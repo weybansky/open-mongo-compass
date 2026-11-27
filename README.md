@@ -39,6 +39,10 @@ Filters accept shell-style syntax as well as JSON:
 { createdAt: { $gte: ISODate("2026-01-01") } }
 ```
 
+The outer braces are optional, so `status: "active"` works too. **Sort** also accepts a short form: `age` sorts ascending, `-age` descending, and `-status, age` sorts by several fields.
+
+If a query can't run, the results are cleared rather than left on screen, so **Count matches** and the exports always match what you see. If you sort by a field no document has, a note says so, since MongoDB ignores that sort instead of reporting an error.
+
 You can switch between list and table views, page through results, and copy a document. Each page holds up to 1000 documents.
 
 The **Download** menu saves the results of the query you last ran, including its filter, projection and sort:

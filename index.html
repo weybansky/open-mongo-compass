@@ -8,13 +8,13 @@
   :root {
     color-scheme: light dark;
     --bg: #f6f7f8; --panel: #ffffff; --line: #dfe3e6; --text: #1c2529; --muted: #62707a;
-    --accent: #00684a; --accent-text: #ffffff; --hover: #eef1f3; --selected: #dff3ea; --danger: #b3261e;
+    --accent: #00684a; --accent-text: #ffffff; --hover: #eef1f3; --selected: #dff3ea; --danger: #b3261e; --warn: #8a5a00;
     --key: #0b5cad; --string: #00684a; --number: #a64b00; --literal: #7a3fb0;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #12181c; --panel: #1a2227; --line: #2f3a41; --text: #e4e9ec; --muted: #94a3ad;
-      --accent: #2fbf8a; --accent-text: #06231a; --hover: #232d33; --selected: #17382c; --danger: #ff8a80;
+      --accent: #2fbf8a; --accent-text: #06231a; --hover: #232d33; --selected: #17382c; --danger: #ff8a80; --warn: #f0c070;
       --key: #7ab8f5; --string: #6fd6ab; --number: #f0ae72; --literal: #c9a2ee;
     }
   }
@@ -39,6 +39,7 @@
   button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
   .muted { color: var(--muted); }
   .error { color: var(--danger); white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; }
+  .warn { color: var(--warn); overflow-wrap: anywhere; margin: 8px 0 0; }
 
   #connect { max-width: 640px; margin: 10vh auto 0; padding: 0 16px; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-top: 16px; }
@@ -126,6 +127,7 @@
         <button class="primary" id="run">Find</button>
       </div>
       <p class="error" id="query-error" hidden></p>
+      <p class="warn" id="query-note" hidden></p>
     </form>
     <div id="toolbar" hidden>
       <span id="range" class="muted"></span>
@@ -283,10 +285,23 @@ function openCollection(db, coll, button) {
 
 /* ---------- Querying ---------- */
 
+// "age" or "-age, name" is a common shorthand for a sort, so accept it.
+function sortShorthand(text) {
+  const fields = text.split(",").map(f => f.trim()).filter(Boolean);
+  if (!fields.every(f => /^-?[A-Za-z_$][\w$]*(\.[\w$]+)*$/.test(f))) return null;
+  return Object.fromEntries(fields.map(f => f.startsWith("-") ? [f.slice(1), -1] : [f, 1]));
+}
+
 // Accepts shell-style input (unquoted keys, ObjectId("..."), /regex/, new Date(...)) and
 // returns Extended JSON for the server. It runs only what you type, in your own browser.
-function toExtendedJson(text, name) {
-  if (!text.trim()) return "{}";
+function toExtendedJson(rawText, name) {
+  let text = rawText.trim();
+  if (!text) return "{}";
+  if (name === "Sort" && !text.startsWith("{")) {
+    const shorthand = sortShorthand(text);
+    if (shorthand) return JSON.stringify(shorthand);
+  }
+  if (!text.startsWith("{")) text = "{" + text + "}";   // Allow 'age: -1' without braces.
   const shell = {
     ObjectId: function (id) { return { $oid: id }; },
     ISODate: function (date) { return date ? new Date(date) : new Date(); },
@@ -297,7 +312,8 @@ function toExtendedJson(text, name) {
   try {
     value = new Function(...Object.keys(shell), '"use strict"; return (' + text + "\n);")(...Object.values(shell));
   } catch (err) {
-    throw new Error(name + " is not valid: " + err.message);
+    const example = name === "Sort" ? "{ age: -1 }" : name === "Projection" ? "{ name: 1 }" : '{ status: "active" }';
+    throw new Error(`${name} is not valid: ${err.message}\nWrite it like ${example}.`);
   }
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(name + " must be an object, like { a: 1 }");
   return JSON.stringify(value, function (key, val) {
@@ -325,6 +341,7 @@ function setBusy(busy) {
 async function runQuery(skip) {
   const seq = ++state.seq;   // Ignore this response if a newer query starts first.
   showError("query-error", "");
+  showError("query-note", "");
   setBusy(true);
   try {
     const limit = Math.min(1000, Math.max(1, parseInt($("limit").value, 10) || 50));
@@ -337,10 +354,29 @@ async function runQuery(skip) {
     $("count").textContent = "Count matches";
     $("count").disabled = false;
     render();
+    warnAboutMissingSortFields();
   } catch (err) {
-    if (seq === state.seq) showError("query-error", err.message);
+    if (seq === state.seq) {
+      // Drop the old results, so Count and Download can't quietly use the previous query.
+      Object.assign(state, { docs: [], hasMore: false, query: null });
+      $("toolbar").hidden = true;
+      $("results").replaceChildren(el("div", { className: "empty", textContent: "This query didn't run, so these aren't your results. Fix the query and press Find." }));
+      showError("query-error", err.message);
+    }
   } finally {
     if (seq === state.seq) setBusy(false);
+  }
+}
+
+// MongoDB ignores a sort on a field no document has, which looks like sorting is broken.
+// Only check when nothing is projected away, or an excluded field would look missing too.
+function warnAboutMissingSortFields() {
+  const { query, docs } = state;
+  if (!docs.length || query.projection !== "{}") return;
+  const missing = Object.keys(JSON.parse(query.sort))
+    .filter(key => !docs.some(doc => doc[key.split(".")[0]] !== undefined));
+  if (missing.length) {
+    showError("query-note", `No document here has ${missing.join(" or ")}, so the sort changed nothing. Check the spelling, including capitals.`);
   }
 }
 
@@ -353,6 +389,7 @@ $("next").onclick = () => runQuery(state.skip + state.docs.length);
 
 // Returns { count, estimated }, or null if counting failed.
 async function countMatches() {
+  if (!state.query) return null;
   const button = $("count");
   button.disabled = true;
   button.textContent = "Counting…";
@@ -372,6 +409,7 @@ $("count").onclick = countMatches;
 
 async function exportAll(format) {
   $("download-menu").open = false;
+  if (!state.query) return;
   showError("query-error", "");
   const result = await countMatches();
   const size = result ? (result.estimated ? "about " : "") + result.count.toLocaleString() : "all matching";
